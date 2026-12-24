@@ -1,0 +1,199 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStringRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Entity validation blueprints
+    function isValidUserProfile(data, userId) {
+      return isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidStringRange(data.displayName, 0, 120)
+        && isValidOptionalString(data, 'email', 254)
+        && isValidOptionalString(data, 'photoURL', 1000)
+        && isValidStringRange(data.customInstructions, 0, 2000)
+        && isValidStringRange(data.responsePreference, 0, 2000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId, conversationId) {
+      return isValidId(data.id)
+        && data.id == conversationId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidStringRange(data.title, 1, 120)
+        && isValidStringRange(data.category, 1, 40)
+        && data.pinned is bool
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, userId, conversationId, messageId) {
+      return isValidId(data.id)
+        && data.id == messageId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.conversationId)
+        && data.conversationId == conversationId
+        && data.sender in ['user', 'assistant']
+        && isValidStringRange(data.content, 0, 30000)
+        && isValidStringRange(data.timestamp, 0, 32)
+        && isValidOptionalString(data, 'toolUsed', 40)
+        && isValidOptionalString(data, 'thoughtProcess', 2000)
+        && data.orderIndex is int
+        && data.orderIndex >= 0
+        && data.orderIndex <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // Master Gate helper for messages subcollection
+    function parentConversationOwnedBy(userId, conversationId) {
+      let convPath = /databases/$(database)/documents/users/$(userId)/conversations/$(conversationId);
+      return exists(convPath) && get(convPath).data.ownerId == request.auth.uid;
+    }
+
+    // /users/{userId} — private profile and preferences (no list allowed to prevent enumeration)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['uid', 'displayName', 'customInstructions', 'responsePreference', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'customInstructions', 'responsePreference', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && (!('email' in incoming()) || incoming().email == request.auth.token.email)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!('email' in incoming()) || incoming().email == request.auth.token.email)
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'customInstructions', 'responsePreference', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // /users/{userId}/conversations/{conversationId}
+      match /conversations/{conversationId} {
+        allow get: if isValidId(userId) && isValidId(conversationId) && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && incoming().keys().hasAll(['id', 'ownerId', 'title', 'category', 'pinned', 'messageCount', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'ownerId', 'title', 'category', 'pinned', 'messageCount', 'createdAt', 'updatedAt'])
+          && isValidConversation(incoming(), userId, conversationId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && existing().ownerId == request.auth.uid
+          && isValidConversation(incoming(), userId, conversationId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'category', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'pinned', 'messageCount', 'updatedAt'])
+          );
+
+        allow delete: if isValidId(userId) && isValidId(conversationId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        // /users/{userId}/conversations/{conversationId}/messages/{messageId}
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId)
+            && isOwner(userId)
+            && (resource == null || (existing().ownerId == request.auth.uid && parentConversationOwnedBy(userId, conversationId)));
+
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && incoming().keys().hasAll(['id', 'ownerId', 'conversationId', 'sender', 'content', 'timestamp', 'orderIndex', 'createdAt'])
+            && incoming().keys().hasOnly(['id', 'ownerId', 'conversationId', 'sender', 'content', 'timestamp', 'toolUsed', 'thoughtProcess', 'orderIndex', 'createdAt'])
+            && isValidMessage(incoming(), userId, conversationId, messageId)
+            && incoming().createdAt == request.time
+            && parentConversationOwnedBy(userId, conversationId);
+
+          allow update: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && existing().ownerId == request.auth.uid
+            && isValidMessage(incoming(), userId, conversationId, messageId)
+            && incoming().id == existing().id
+            && incoming().ownerId == existing().ownerId
+            && incoming().conversationId == existing().conversationId
+            && incoming().sender == existing().sender
+            && incoming().createdAt == existing().createdAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'timestamp', 'thoughtProcess', 'toolUsed'])
+            && parentConversationOwnedBy(userId, conversationId);
+
+          allow delete: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId)
+            && isOwner(userId)
+            && existing().ownerId == request.auth.uid
+            && parentConversationOwnedBy(userId, conversationId);
+        }
+      }
+    }
+  }
+}

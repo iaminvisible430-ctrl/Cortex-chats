@@ -1,0 +1,6 @@
+{
+  "name": "ChatGPT",
+  "description": "Full-featured AI chat interface powered by Google Gemini with real-time text generation, search grounding, multi-step reasoning, voice mode, and vision capabilities.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
